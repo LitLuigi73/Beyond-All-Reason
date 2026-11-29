@@ -51,6 +51,7 @@ end, math.huge)
 ---@field giveOrders table
 ---@field playSound table
 ---@field enqueueSound table
+---@field stopSound table
 ---@field processSoundQueue table
 ---@field activateStage table
 ---@field changeStage table
@@ -343,6 +344,7 @@ function MB:Build(installed)
 	local giveOrdersCalls = {}
 	local playSoundCalls = {}
 	local enqueueSoundCalls = {}
+	local stopSoundCalls = {}
 	local processSoundQueueCalls = {}
 	local activateStageCalls = {}
 	local changeStageCalls = {}
@@ -383,6 +385,9 @@ function MB:Build(installed)
 		end,
 		EnqueueSound = function(soundfile, volume, position)
 			enqueueSoundCalls[#enqueueSoundCalls + 1] = { soundfile = soundfile, volume = volume, position = position }
+		end,
+		StopSound = function(soundfile)
+			stopSoundCalls[#stopSoundCalls + 1] = { soundfile = soundfile }
 		end,
 		ProcessSoundQueue = function(frameNumber)
 			processSoundQueueCalls[#processSoundQueueCalls + 1] = { frame = frameNumber }
@@ -457,6 +462,8 @@ function MB:Build(installed)
 		Stages = stages,
 		Objectives = objectives,
 		ConditionKinds = VFS.Include("luarules/mission_api/condition_kinds.lua"),
+		Batch = VFS.Include("luarules/mission_api/batch.lua"),
+		Variables = VFS.Include("luarules/mission_api/variables.lua"),
 	}
 
 	if self.realParameterTypes then
@@ -508,6 +515,7 @@ function MB:Build(installed)
 			giveOrders = giveOrdersCalls,
 			playSound = playSoundCalls,
 			enqueueSound = enqueueSoundCalls,
+			stopSound = stopSoundCalls,
 			processSoundQueue = processSoundQueueCalls,
 			activateStage = activateStageCalls,
 			changeStage = changeStageCalls,
@@ -530,6 +538,7 @@ function MB:Build(installed)
 				spawnFeatureCalls,
 				playSoundCalls,
 				enqueueSoundCalls,
+				stopSoundCalls,
 				processSoundQueueCalls,
 				activateStageCalls,
 				changeStageCalls,
