@@ -8,7 +8,6 @@ return {
 		canpatrol = false,
 		canrepeat = false,
 		cantbetransported = false,
-		mass = 750,
 		cloakcost = 1,
 		collide = false,
 		collisionvolumeoffsets = "0 0 0",
