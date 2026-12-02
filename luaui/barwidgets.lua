@@ -139,6 +139,28 @@ if spIsReplay() or spGetSpectatingState() then
 	allowunitcontrolwidgets = true
 end
 
+-- A config value LuaUI changes is announced to the widgets (widget:SettingChanged): the setters note the
+-- keys whose stored value they changed, widgetHandler:Update hands them out. Replaced on the shared Spring
+-- table, before any widget loads and keeps its own copy of a setter.
+local pendingSettings = {} -- key -> true
+local hasPendingSettings = false
+do
+	local spGetConfigString = Spring.GetConfigString
+	local function announcing(set)
+		return function(key, value, useOverlay)
+			local before = spGetConfigString(key, "")
+			set(key, value, useOverlay)
+			if spGetConfigString(key, "") ~= before then
+				pendingSettings[key] = true
+				hasPendingSettings = true
+			end
+		end
+	end
+	Spring.SetConfigInt = announcing(Spring.SetConfigInt)
+	Spring.SetConfigFloat = announcing(Spring.SetConfigFloat)
+	Spring.SetConfigString = announcing(Spring.SetConfigString)
+end
+
 -- Convenience copies for protected member access.
 local table = copyTable(table)
 local string = copyTable(string)
@@ -313,6 +335,7 @@ local callInLists = {
 	"GameProgress",
 	"CommandsChanged",
 	"LanguageChanged",
+	"SettingChanged",
 	"UnitBlocked",
 	"BuildOptionsChanged",
 	"VisibleUnitAdded",
@@ -367,6 +390,7 @@ local callInLists = {
 	"LavaRenderState",
 	"ClearMapMarks",
 	"RecvSkirmishAIMessage",
+	"InterfaceEvent",
 
 	-- these use mouseOwner instead of lists
 	--  'MouseMove',
@@ -1046,6 +1070,11 @@ local function CreateSandboxedSystem()
 	sandboxedSpring.Start = refuseEngineRestart
 	sandboxedSpring.Restart = refuseEngineRestart
 	sandboxedSpring.Reload = refuseEngineRestart
+	-- Would steer an AI that this player hosts, such as a mission's campaign AI.
+	function sandboxedSpring.SendSkirmishAIMessage()
+		warnOnce("User widgets cannot send messages to a skirmish AI")
+		return false
+	end
 	sandboxedSpring.GetModOptions = BAR.GetModOptionsCopy
 	local sandboxedGame
 	if not allowunitcontrolwidgets then
@@ -1104,6 +1133,7 @@ function widgetHandler:Initialize()
 	self:LoadConfigData()
 	self:SetWindowsHideInterface(Spring.GetConfigInt("WindowsHideInterface", 0) == 1)
 	self:InitPause()
+	self:InitInterfaceEvents()
 
 	if self.allowUserWidgets == nil then
 		self.allowUserWidgets = true
@@ -1997,6 +2027,15 @@ newWidget = function(self, enableLocalsAccess, fromZip, filename)
 		end
 		wh.UnlockKeyboard = function(_, reason)
 			return self:UnlockKeyboard(reason)
+		end
+	end
+	-- see widgetHandler:InterfaceEvent; only game widgets say them
+	wh.InterfaceEventsWanted = function(_)
+		return self:InterfaceEventsWanted()
+	end
+	if fromZip then
+		wh.InterfaceEvent = function(_, kind, id, detail)
+			return self:InterfaceEvent(kind, id, detail)
 		end
 	end
 	-- see widgetHandler:Pause
@@ -3002,8 +3041,8 @@ end
 --      widgetHandler:HideInterface("cutscene")             -- keeps the menu buttons
 --      widgetHandler:HideInterface("cutscene", {"Chat"})   -- keeps chat as well
 --      widgetHandler:ShowInterface("cutscene")
---  The menu buttons stay through every hide, so the player always has the quit dialog,
---  and a drag a now-hidden widget had going is dropped, so its release acts on nothing.
+--  The menu buttons (and the GUI Shader, which draws their dialog) stay through every hide,
+--  so the player always has the quit dialog, and a drag a now-hidden widget had going is dropped, so its release acts on nothing.
 --  Requests are named so two callers cannot switch each other off, and the
 --  interface returns once the last one is released.
 --
@@ -3049,8 +3088,9 @@ local modalPauseAllowed = false -- only in singleplayer and replays
 local interfaceHiddenReasons = {} -- reason -> { owner = widget that asked, keep = set of widget names }
 local interfaceHidden = false
 local interfaceAllowedNames = {} -- union of the names every active reason keeps
--- kept through every hide, so there is always a way back out
-local INTERFACE_ALWAYS_KEEP = { "Top Bar Buttons" }
+-- kept through every hide, so there is always a way back out: the menu buttons, and the GUI Shader,
+-- which draws their quit dialog (insertRenderDlist); it still hides the blur of hidden widgets
+local INTERFACE_ALWAYS_KEEP = { "Top Bar Buttons", "GUI Shader" }
 
 -- Keyboard lock, checked in KeyPress before the text owner and the action handler.
 local keyboardLockReasons = {} -- reason -> { owner, keys = set of key codes, actions = set of action names }
@@ -3503,6 +3543,10 @@ function widgetHandler:Update()
 	-- window that was opened by the input events just handled
 	self:UpdateModalState(deltaTime)
 
+	if hasPendingSettings then
+		self:FlushSettings()
+	end
+
 	if self.keyBindingsDirty then
 		self.keyBindingsDirty = false
 		tracyZoneBeginN("W:KeyBindingsChanged")
@@ -3521,6 +3565,7 @@ function widgetHandler:Update()
 	tracyZoneEnd()
 
 	self:UpdatePause()
+	self:UpdateInterfaceEvents()
 	return
 end
 
@@ -3548,6 +3593,12 @@ function widgetHandler:RecoverWidgetSelector()
 end
 
 function widgetHandler:ConfigureLayout(command)
+	local ran = self:RunTextCommand(command)
+	self.hotkeyEvents.actionFallback(command, ran)
+	return ran
+end
+
+function widgetHandler:RunTextCommand(command)
 	if command == "reconf" then
 		self:SendConfigData()
 		return true
@@ -3616,6 +3667,7 @@ end
 
 function widgetHandler:CommandNotify(id, params, options)
 	tracyZoneBeginN("W:CommandNotify")
+	self.hotkeyEvents.commandGiven(id)
 	for _, w in ipairs(self.CommandNotifyList) do
 		tracyZoneBeginN(w._tracyCommandNotifyName)
 		local consumed = w:CommandNotify(id, params, options)
@@ -4089,11 +4141,24 @@ function widgetHandler:KeyPress(key, mods, isRepeat, label, unicode, scanCode, a
 		end
 	end
 
+	-- (see "Interface events": which of the press's actions gets invoked is said as a hotkey)
+	local hotkey = not (keyLocked or isRepeat) and actions and actions[1] and self:InterfaceEventsWanted()
+	if hotkey then
+		self.hotkeyEvents.keyDown()
+	end
+
 	if keyLocked then
 		keyboardSwallowed[scanCode] = "binds"
-	elseif self.actionHandler:KeyAction(true, key, mods, isRepeat, scanCode, actions) then
-		tracyZoneEnd()
-		return true
+	else
+		local shared = hotkey and self.hotkeyEvents.shared or nil
+		local taken, takenAction = self.actionHandler:KeyAction(true, key, mods, isRepeat, scanCode, actions, shared)
+		if taken then
+			if hotkey then
+				self.hotkeyEvents.pressed(actions, takenAction)
+			end
+			tracyZoneEnd()
+			return true
+		end
 	end
 
 	-- A key bound to /widgetselector - F11 - with no selector running to answer it.
@@ -4114,6 +4179,9 @@ function widgetHandler:KeyPress(key, mods, isRepeat, label, unicode, scanCode, a
 				return true
 			end
 		end
+	end
+	if hotkey then
+		self.hotkeyEvents.pressed(actions)
 	end
 	tracyZoneEnd()
 	return false
@@ -4208,6 +4276,7 @@ end
 
 function widgetHandler:MousePress(x, y, button)
 	tracyZoneBeginN("W:MousePress")
+	self.hotkeyEvents.mouse()
 	if self.mouseOwner then
 		-- unfiltered: a drag that started before the window opened has to finish
 		self.mouseOwner:MousePress(x, y, button)
@@ -4246,6 +4315,7 @@ end
 
 function widgetHandler:MouseRelease(x, y, button)
 	tracyZoneBeginN("W:MouseRelease")
+	self.hotkeyEvents.mouse()
 	local mo = self.mouseOwner
 	local _, _, lmb, mmb, rmb = Spring.GetMouseState()
 	if not (lmb or mmb or rmb) then
@@ -4642,6 +4712,84 @@ function widgetHandler:RecvSkirmishAIMessage(aiTeam, dataStr)
 	return
 end
 
+--------------------------------------------------------------------------------
+--
+--  Interface events
+--
+--  What the player does with the interface, by element: widget:InterfaceEvent(kind, id, detail) here and
+--  gadget:InterfaceEvent in LuaRules unsynced (missions). The id names the element by names that stay,
+--  "<panel>.<kind>.<key>" (buildmenu.unit.armmex); the kinds are listed at widgetHandler:InterfaceEvent.
+--  A game widget that has them calls widgetHandler:InterfaceEvent while widgetHandler:InterfaceEventsWanted().
+--  The handler says the "hotkey" ones itself: the bound action a key press invoked, as bound ("attack",
+--  "group select 3"), never the key (luaui/Include/hotkey_events.lua has the rules).
+--  LuaUI cannot call LuaRules, so LuaRules takes the events kept for it each Update while a gadget has the
+--  callin (TakeInterfaceEvents, see luarules/callins/synthetic_callins.lua).
+--
+
+-- the events kept for LuaRules, as kind, id, detail runs; at most max of them, dropped after misses Updates
+-- without a take (LuaRules no longer listens)
+local forRules = { events = {}, count = 0, spare = {}, spareCount = 0, max = 128, misses = 30, missed = 30 }
+
+function widgetHandler:InitInterfaceEvents()
+	local q = forRules
+	local HotkeyEvents = VFS.Include(LUAUI_DIRNAME .. "Include/hotkey_events.lua", nil, VFS.ZIP)
+	self.hotkeyEvents = HotkeyEvents.new(function(action)
+		self:InterfaceEvent("hotkey", action)
+	end, Spring)
+	-- LuaRules unsynced, each Update while a gadget has the callin: what happened since its last take
+	self:RegisterGlobal(self, "TakeInterfaceEvents", function()
+		q.missed = 0
+		local events, count = q.events, q.count
+		if count == 0 then
+			return
+		end
+		-- (the returned table is copied into LuaRules after this: the other one is filled meanwhile)
+		local spare = q.spare
+		for i = 1, q.spareCount * 3 do
+			spare[i] = nil
+		end
+		q.events, q.count, q.spare, q.spareCount = spare, 0, events, count
+		return events, count
+	end)
+end
+
+function widgetHandler:UpdateInterfaceEvents()
+	self.hotkeyEvents.update()
+	local q = forRules
+	if q.missed < q.misses then
+		q.missed = q.missed + 1
+		if q.missed == q.misses then
+			for i = 1, q.count * 3 do
+				q.events[i] = nil
+			end
+			q.count = 0
+		end
+	end
+end
+
+---Whether a widget or gadget has the InterfaceEvent callin: a widget saying them can skip the work while not.
+---@return boolean
+function widgetHandler:InterfaceEventsWanted()
+	return forRules.missed < forRules.misses or self.InterfaceEventList[1] ~= nil
+end
+
+---@param kind string click, change, open, close, hover, leave, dwell, idle, command, select, hotkey
+---@param id string the element, "<namespace>.<kind>.<key>"; of a hotkey, the action
+---@param detail any the mouse button, the new value, ...
+function widgetHandler:InterfaceEvent(kind, id, detail)
+	tracyZoneBeginN("W:InterfaceEvent")
+	local q = forRules
+	if q.missed < q.misses and q.count < q.max then
+		local at, events = q.count * 3, q.events
+		events[at + 1], events[at + 2], events[at + 3] = kind, id, detail
+		q.count = q.count + 1
+	end
+	for _, w in ipairs(self.InterfaceEventList) do
+		w:InterfaceEvent(kind, id, detail)
+	end
+	tracyZoneEnd()
+end
+
 function widgetHandler:GameSetup(state, ready, playerStates)
 	tracyZoneBeginN("W:GameSetup")
 	for _, w in ipairs(self.GameSetupList) do
@@ -4673,6 +4821,46 @@ function widgetHandler:LanguageChanged()
 	tracyZoneBeginN("W:LanguageChanged")
 	for _, w in ipairs(self.LanguageChangedList) do
 		w:LanguageChanged()
+	end
+	tracyZoneEnd()
+end
+
+-- Settings every interface element is sized or tinted by: after one changes, the widgets lay out and draw
+-- again as for a new view size (they read these in ViewResize).
+widgetHandler.interfaceSettings = {
+	ui_scale = true,
+	ui_opacity = true,
+	ui_tilescale = true,
+	ui_tileopacity = true,
+	ui_supersample = true,
+}
+
+---Announces a config key whose change the setters did not see (an engine command or a gadget wrote it);
+---also Script.LuaUI.SettingChanged(key). Widgets hear it on the next Update.
+---@param key string
+function widgetHandler:SettingChanged(key)
+	pendingSettings[key] = true
+	hasPendingSettings = true
+end
+
+-- widget:SettingChanged(key, value) for each key noted since the last Update; value is what is stored
+-- now, a number when it reads as one.
+function widgetHandler:FlushSettings()
+	tracyZoneBeginN("W:SettingChanged")
+	local keys = pendingSettings
+	pendingSettings, hasPendingSettings = {}, false
+	local resize = false
+	for key in pairs(keys) do
+		local stored = Spring.GetConfigString(key, "")
+		local value = tonumber(stored) or stored
+		for _, w in ipairs(self.SettingChangedList) do
+			w:SettingChanged(key, value)
+		end
+		resize = resize or self.interfaceSettings[key] == true
+	end
+	if resize then
+		local vsx, vsy = Spring.GetViewGeometry()
+		self:ViewResize(vsx, vsy)
 	end
 	tracyZoneEnd()
 end
