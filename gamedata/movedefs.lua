@@ -331,7 +331,7 @@ local moveDatas = {
 		maxwaterdepth = DEPTH.MAX_SHALLOW,
 		depthmodparams = depthModGeneric,
 	},
-	-- corkorg legeheatraymech
+	-- corkorg armbanth legeheatraymech
 	VBOT6 = {
 		crushstrength = CRUSH.HUGE,
 		depthmod = 0,
