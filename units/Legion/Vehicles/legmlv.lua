@@ -1,8 +1,7 @@
 return {
 	legmlv = {
 		activatewhenbuilt = true,
-		-- builddistance = 96,
-		builddistance = 200,
+		builddistance = 96,
 		builder = true,
 		buildpic = "legmlv.DDS",
 		buildtime = 3500,
@@ -144,7 +143,7 @@ return {
 				turret = true,
 				weapontimer = 0.1,
 				weapontype = "Cannon",
-				weaponvelocity = 275,
+				weaponvelocity = 600,
 				damage = {
 					default = 15,
 				},
@@ -154,6 +153,7 @@ return {
 			[1] = {
 				def = "MINESWEEP",
 				onlytargetcategory = "MINE",
+				badtargetcategory = "VTOL",
 			},
 		},
 	},
